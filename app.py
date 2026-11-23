@@ -1,116 +1,127 @@
-import streamlit as st
-import pandas as pd
-import numpy as np
+import os
 import joblib
-import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import streamlit as st
 
-# 1. Configure the browser tab title and wide dashboard layout
-st.set_page_config(page_title="NASA Turbofan RUL Monitor", layout="wide")
+st.set_page_config(page_title="Turbofan RUL Predictor (FD001)", layout="centered")
 
-# 2. Load the saved ML pipeline bundle (cached so it only loads once)
+DATA_DIR = "CMaps" if os.path.exists("CMaps/test_FD001.txt") else "data"
+MODEL_PATH = "models/rul_rf_fd001.joblib"
+BENCHMARK_PATH = "results/benchmark_results.csv"
+
+col_names = (
+    ["unit_number", "time_in_cycles", "setting_1", "setting_2", "setting_3"]
+    + [f"s_{i}" for i in range(1, 22)]
+)
+
+
 @st.cache_resource
-def load_pipeline():
-    return joblib.load('models/rul_rf_pipeline.joblib')
+def load_bundle():
+    return joblib.load(MODEL_PATH)
 
-# 3. Load the raw dataset and compute True Clipped RUL for comparison
+
 @st.cache_data
-def load_data(r_early):
-    index_cols = ['unit_number', 'time_in_cycles']
-    setting_cols = ['setting_1', 'setting_2', 'setting_3']
-    sensor_cols = [f's_{i}' for i in range(1, 22)]
-    col_names = index_cols + setting_cols + sensor_cols
+def load_test_data():
+    df_test = pd.read_csv(
+        os.path.join(DATA_DIR, "test_FD001.txt"),
+        sep=r"\s+",
+        header=None,
+        names=col_names,
+    )
+    y_test = pd.read_csv(
+        os.path.join(DATA_DIR, "RUL_FD001.txt"),
+        sep=r"\s+",
+        header=None,
+        names=["RUL"],
+    )
+    return df_test, y_test["RUL"]
 
-    df = pd.read_csv('data/train_FD001.txt', sep=r'\s+', header=None, names=col_names)
-    
-    # Calculate True Clipped RUL: min(max(C_i) - c_{i,t}, r_early)
-    max_cycles = df.groupby('unit_number')['time_in_cycles'].transform('max')
-    df['RUL'] = (max_cycles - df['time_in_cycles']).clip(upper=r_early)
-    return df
 
-# Load pipeline and data
-bundle = load_pipeline()
-rf_model = bundle['model']
-scaler = bundle['scaler']
-sensor_features = bundle['sensor_features']
-r_early = bundle['r_early']
+if not os.path.exists(MODEL_PATH):
+    st.error("Model not found. Run `python train_fd001.py` first.")
+    st.stop()
 
-df_all = load_data(r_early)
+bundle = load_bundle()
+df_test, y_test_raw = load_test_data()
 
-# --- UI Layout & Sidebar ---
-st.title("✈️ NASA Turbofan Jet Engine RUL Predictive Maintenance")
-st.markdown("Monitor engine sensor degradation and predict **Remaining Useful Life (RUL)** using our trained Random Forest pipeline.")
+selected_features = bundle["selected_features"]
+scaler = bundle["scaler"]
 
-st.sidebar.header("🔧 Engine Selection")
-engine_list = df_all['unit_number'].unique()
-selected_engine = st.sidebar.selectbox(
-    "Select Engine Unit (81–100 are Unseen Validation):",
-    options=engine_list,
-    index=80  # Engine #81 by default
+# Direction each sensor drifts as an engine wears down (+1 or -1)
+wear_direction = (
+    np.sign(df_test[selected_features].corrwith(df_test["time_in_cycles"]))
+    .fillna(1.0)
+    .values
 )
 
-engine_df = df_all[df_all['unit_number'] == selected_engine].copy()
-max_cycle = int(engine_df['time_in_cycles'].max())
+# ==============================================================================
+# SIDEBAR: ENGINE PICKER + 1 WEAR SLIDER
+# ==============================================================================
+st.sidebar.header("Controls")
+engine_ids = sorted(df_test["unit_number"].unique())
+selected_engine = st.sidebar.selectbox("Select Test Engine (1–100)", engine_ids, index=0)
 
-current_cycle = st.sidebar.slider(
-    "Simulate Current Cycle (T):",
-    min_value=1,
-    max_value=max_cycle,
-    value=max_cycle
+added_cycles = st.sidebar.slider(
+    "Add Engine Wear (Simulated Cycles)",
+    min_value=0,
+    max_value=150,
+    value=0,
+    step=5,
 )
 
-# --- Inference & Alerts ---
-history_df = engine_df[engine_df['time_in_cycles'] <= current_cycle].copy()
+# ==============================================================================
+# SIMULATE TRAJECTORY & PREDICT RUL
+# ==============================================================================
+df_eng = df_test[df_test["unit_number"] == selected_engine].copy()
+X_hist_scaled = scaler.transform(df_eng[selected_features])
+last_cycle = int(df_eng["time_in_cycles"].iloc[-1])
 
-X_engine_scaled = pd.DataFrame(
-    scaler.transform(history_df[sensor_features]),
-    columns=sensor_features,
-    index=history_df.index
-)
-
-history_df['Predicted_RUL'] = rf_model.predict(X_engine_scaled)
-
-latest_pred_rul = history_df['Predicted_RUL'].iloc[-1]
-latest_true_rul = history_df['RUL'].iloc[-1]
-
-col1, col2, col3 = st.columns(3)
-col1.metric("Current Cycle (T)", f"{current_cycle} / {max_cycle}")
-col2.metric("Predicted RUL (ŷ)", f"{latest_pred_rul:.1f} cycles")
-col3.metric("True Clipped RUL (y)", f"{latest_true_rul} cycles", delta=f"{latest_pred_rul - latest_true_rul:.1f} error")
-
-TAU_CRIT = 25
-TAU_WARN = 60
-
-if latest_pred_rul <= TAU_CRIT:
-    st.error(f"🚨 **CRITICAL ALERT:** Predicted RUL is {latest_pred_rul:.1f} cycles (≤ {TAU_CRIT}). Ground engine #{selected_engine} for immediate overhaul!")
-elif latest_pred_rul <= TAU_WARN:
-    st.warning(f"⚠️ **WARNING:** Predicted RUL is {latest_pred_rul:.1f} cycles (≤ {TAU_WARN}). Schedule maintenance for engine #{selected_engine} soon.")
+if added_cycles > 0:
+    z_last = X_hist_scaled[-1]
+    extra_steps = np.arange(1, added_cycles + 1)[:, None]
+    z_future = z_last[None, :] + (extra_steps * 0.028 * wear_direction[None, :])
+    X_all_scaled = np.vstack([X_hist_scaled, z_future])
+    all_cycles = np.arange(1, last_cycle + added_cycles + 1)
 else:
-    st.success(f"✅ **HEALTHY:** Predicted RUL is {latest_pred_rul:.1f} cycles (> {TAU_WARN}). Engine #{selected_engine} is operating normally.")
+    X_all_scaled = X_hist_scaled
+    all_cycles = df_eng["time_in_cycles"].values
 
-# --- Plots ---
-st.markdown("---")
-left_col, right_col = st.columns(2)
+all_preds = bundle["model"].predict(
+    pd.DataFrame(X_all_scaled, columns=selected_features)
+)
 
-with left_col:
-    st.subheader(f"📉 RUL Trajectory (Cycles 1 to {current_cycle})")
-    fig1, ax1 = plt.subplots(figsize=(6, 4))
-    ax1.plot(history_df['time_in_cycles'], history_df['RUL'], 'k--', label='True Clipped RUL ($y$)', linewidth=2)
-    ax1.plot(history_df['time_in_cycles'], history_df['Predicted_RUL'], color='#e63946', label=r'Predicted RUL ($\hat{y}$)', linewidth=2)
-    ax1.axhline(TAU_CRIT, color='red', linestyle=':', alpha=0.6, label=f'Critical Threshold ({TAU_CRIT})')
-    ax1.axhline(TAU_WARN, color='orange', linestyle=':', alpha=0.6, label=f'Warning Threshold ({TAU_WARN})')
-    ax1.set_xlabel("Time in Cycles (t)")
-    ax1.set_ylabel("RUL (Cycles)")
-    ax1.legend()
-    ax1.grid(True, alpha=0.3)
-    st.pyplot(fig1)
+pred_rul = float(all_preds[-1])
+true_rul = int(min(y_test_raw.iloc[selected_engine - 1], bundle["r_early"]))
 
-with right_col:
-    st.subheader("🔍 Physical Sensor Degradation")
-    selected_sensor = st.selectbox("Select Sensor to Inspect:", options=sensor_features, index=7)
-    fig2, ax2 = plt.subplots(figsize=(6, 4))
-    ax2.plot(history_df['time_in_cycles'], history_df[selected_sensor], color='#1d3557', linewidth=1.8)
-    ax2.set_title(f"Sensor {selected_sensor} Readings over Time (Engine #{selected_engine})")
-    ax2.set_xlabel("Time in Cycles (t)")
-    ax2.set_ylabel(f"{selected_sensor} Raw Value")
-    ax2.grid(True, alpha=0.3)
-    st.pyplot(fig2)
+# ==============================================================================
+# MAIN PAGE
+# ==============================================================================
+st.title("Jet Engine RUL Predictor (FD001)")
+st.caption("NASA CMAPSS • Sea-Level Cruise • HPC Degradation")
+
+col1, col2 = st.columns(2)
+col1.metric("Predicted Remaining Life", f"{pred_rul:.1f} cycles")
+col2.metric("Actual Remaining Life (Original)", f"{true_rul} cycles")
+
+if pred_rul > 70:
+    st.success("Status: HEALTHY — Normal operation.")
+elif pred_rul > 30:
+    st.warning("Status: WARNING — Schedule maintenance soon.")
+else:
+    st.error("Status: CRITICAL — Immediate inspection required!")
+
+# RUL Trajectory Chart (goes down as you add wear)
+st.subheader(f"Engine #{selected_engine} — RUL Trajectory")
+traj_df = pd.DataFrame(
+    {"Predicted RUL (Cycles)": all_preds},
+    index=all_cycles,
+)
+traj_df.index.name = "Flight Cycle"
+st.line_chart(traj_df)
+
+# Model Comparison Bar Chart
+if os.path.exists(BENCHMARK_PATH):
+    st.subheader("Model RMSE Comparison")
+    df_bench = pd.read_csv(BENCHMARK_PATH).set_index("Model")
+    st.bar_chart(df_bench["Val_RMSE"])
